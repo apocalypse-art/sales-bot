@@ -21,10 +21,11 @@ const {
 } = require('./openSeaService');
 const { identifyMarketplace, nameSettlementContract } = require('./marketplaceService');
 const { resolvePrimarySale } = require('./mintService');
+const { resolveSecondarySale } = require('./saleResolver');
 const { fetchOnChainMetadata } = require('./tokenMetadataService');
 const { fetchEthUsdPrice } = require('./priceService');
 const { downloadImageBuffer } = require('./imageService');
-const { postSaleTweet } = require('./twitterService');
+const { postSaleTweet, sendOwnerDm, formatEth, formatUsd } = require('./twitterService');
 const CONTRACTS = require('./contracts');
 const {
   OVERSOUL_CONTRACT,
@@ -69,7 +70,7 @@ const announcedTokenIds = new Set();
  * }
  */
 async function handleAlchemyActivity(activity, network) {
-  const { fromAddress, contractAddress, erc721TokenId, erc1155Metadata, log } = activity;
+  const { fromAddress, toAddress, contractAddress, erc721TokenId, erc1155Metadata, log } = activity;
 
   // Skip contracts not in our registry
   const collection = CONTRACTS[contractAddress?.toLowerCase()];
@@ -132,12 +133,18 @@ async function handleAlchemyActivity(activity, network) {
     }
   }
 
+  // What the DMs to the artist need to say which sale this was.
+  const ctx = { collectionName, tokenId, txHash, network, buyer: toAddress ?? null };
+
   try {
     if (isMint) {
-      return await handlePrimarySale({ contractAddress, tokenId, txHash, network });
+      return await handlePrimarySale({ contractAddress, tokenId, txHash, network, ctx });
     }
-    return await handleSecondarySale({ contractAddress, tokenId, txHash, network });
+    return await handleSecondarySale({ contractAddress, tokenId, txHash, network, fromAddress, toAddress, ctx });
   } catch (err) {
+    // Whatever went wrong, the artist hears about it — a sale must never again
+    // go missing with nothing but a line in a log that Railway soon discards.
+    await alertOwner(ctx, `the bot hit an error: ${err.message}`);
     // The hash is marked BEFORE the work, so several activities from one
     // transaction cannot all be processed at once. If the work then fails, that
     // mark becomes a lie: it would swallow a redelivery of a sale we never
@@ -156,11 +163,12 @@ async function handleAlchemyActivity(activity, network) {
  * Primary sale: the buyer minted the token. Price comes from the mint
  * transaction; name and image come from OpenSea's NFT endpoint.
  */
-async function handlePrimarySale({ contractAddress, tokenId, txHash, network }) {
+async function handlePrimarySale({ contractAddress, tokenId, txHash, network, ctx }) {
   const primary = await resolvePrimarySale({ txHash, contractAddress, network });
 
   if (!primary) {
     console.log('Could not read the mint transaction — skipping (cannot tell a sale from an airdrop).');
+    await alertOwner(ctx, 'a mint came in, but its transaction could not be read, so the bot cannot tell a sale from an airdrop. Not announced.');
     return;
   }
   if (primary.isFree) {
@@ -173,7 +181,183 @@ async function handlePrimarySale({ contractAddress, tokenId, txHash, network }) 
   // ── Wait for OpenSea to index the newly minted token ──────────────────────
   console.log(`Paid mint: ${ethPrice} ETH. Waiting ${OPENSEA_INDEX_DELAY_MS / 1000}s for OpenSea to index the token…`);
   await delay(OPENSEA_INDEX_DELAY_MS);
-  let meta = await fetchMetadataWithRetry(contractAddress, tokenId, network);
+  const meta = await fetchArtwork(contractAddress, tokenId, network, { retry: true });
+
+  // ── Marketplace: we already know which contract settled the mint ──────────
+  const marketplace = nameSettlementContract(settlementAddress);
+  if (marketplace) {
+    console.log(`Marketplace resolved: ${marketplace}`);
+  } else {
+    console.log(`Mint settled through unknown contract ${settlementAddress} — tweeting without a marketplace name.`);
+  }
+
+  const usdPrice = await toUsd(ethPrice, 'ETH');
+
+  const baseName  = meta.tokenName || `#${tokenId}`;
+  const tokenName = quantity > 1 ? `${baseName} ×${quantity}` : baseName;
+  // The token's OpenSea page even before OpenSea has indexed it (it will have by the time anyone clicks);
+  // an explorer link only where OpenSea has no chain slug for us.
+  const saleLink  = meta.openSeaUrl ?? openSeaAssetLink(network, contractAddress, tokenId, txHash);
+
+  console.log(`Primary sale confirmed: ${tokenName} — ${ethPrice} ETH ${usdPrice != null ? `($${usdPrice.toFixed(2)})` : '(USD unknown)'}${marketplace ? ` on ${marketplace}` : ''}`);
+
+  const imageBuffer = meta.imageUrl ? await downloadImageBuffer(meta.imageUrl) : null;
+
+  await announceSale(ctx, {
+    tokenName,
+    ethPrice,
+    usdPrice,
+    currency: 'ETH',
+    marketplace,
+    saleLink,
+    imageBuffer,
+  });
+}
+
+/**
+ * Secondary sale: the token changed hands.
+ *
+ * The CHAIN is asked first (saleResolver.js): the sale transaction says who
+ * paid what on Manifold's marketplace and on OpenSea/Seaport, with no API key
+ * and no wait. OpenSea's sale record is only a last resort for a marketplace
+ * the resolver cannot read. OpenSea never records Manifold marketplace sales,
+ * which is how The Origins #28 (2 ETH, 2026-11-27) went unannounced.
+ */
+async function handleSecondarySale({ contractAddress, tokenId, txHash, network, fromAddress, toAddress, ctx }) {
+  const chain = await resolveSecondarySale({ txHash, contractAddress, tokenId, network, fromAddress, toAddress });
+
+  if (chain.kind === 'not-a-sale') {
+    console.log(`Not a sale: ${chain.reason} — skipping.`);
+    return;
+  }
+
+  if (chain.kind === 'sale') {
+    const { ethPrice, currency, quantity, marketplace } = chain;
+    console.log(`Sale read from the chain: ${ethPrice} ${currency}${quantity > 1 ? ` for ${quantity}` : ''} on ${marketplace}.`);
+    const meta = await fetchArtwork(contractAddress, tokenId, network, { retry: false });
+    const usdPrice = await toUsd(ethPrice, currency);
+    const baseName = meta.tokenName || `#${tokenId}`;
+    const tokenName = quantity > 1 ? `${baseName} ×${quantity}` : baseName;
+    const saleLink = meta.openSeaUrl ?? openSeaAssetLink(network, contractAddress, tokenId, txHash);
+
+    console.log(`Sale confirmed: ${tokenName} — ${ethPrice} ${currency} ${usdPrice != null ? `($${usdPrice.toFixed(2)})` : '(USD unknown)'} on ${marketplace}`);
+    const imageBuffer = meta.imageUrl ? await downloadImageBuffer(meta.imageUrl) : null;
+    await announceSale(ctx, { tokenName, ethPrice, usdPrice, currency, marketplace, saleLink, imageBuffer });
+    return;
+  }
+
+  // ── The chain could not say: fall back to OpenSea's sale record ───────────
+  console.warn(`Chain could not price this transfer (${chain.reason}) — asking OpenSea.`);
+  console.log(`Waiting ${OPENSEA_INDEX_DELAY_MS / 1000}s for OpenSea to index…`);
+  await delay(OPENSEA_INDEX_DELAY_MS);
+
+  let sale;
+  try {
+    sale = await fetchRecentSale(contractAddress, tokenId, network);
+  } catch (err) {
+    // Rethrown, so the tx is unmarked (a redelivery gets a real second try) and
+    // it shows as an error naming the sale, not a quiet one-line skip.
+    throw new Error(`OpenSea lookup failed (${err.message}) — sale on tx ${txHash} NOT announced`);
+  }
+
+  if (!sale) {
+    if (TWEET_WITHOUT_PRICE_NETWORKS.has(network)) {
+      // OpenSea had no sale record for this transfer, but on these chains we
+      // still post a price-less tweet rather than stay silent.
+      console.log(`No OpenSea sale record for ${network} — tweeting without price/image.`);
+      const saleLink = buildChainExplorerLink(network, contractAddress, tokenId, txHash);
+      await announceSale(ctx, {
+        tokenName:   `#${tokenId}`,
+        ethPrice:    null,
+        usdPrice:    null,
+        currency:    'ETH',
+        marketplace: 'Shape',
+        saleLink,
+        imageBuffer: null,
+      });
+    } else {
+      // Money moved (the resolver said so), yet nobody can price it. Say it
+      // loudly: this line is the one to search for when a sale goes missing.
+      console.warn(`MISSED? Money moved on tx ${txHash}, but neither the chain nor OpenSea gave a sale — not announced.`);
+      await alertOwner(ctx, `money moved, but the bot could not price it (${chain.reason}). Not announced — check it.`);
+    }
+    return;
+  }
+
+  const { tokenName, imageUrl, ethPrice, currency, protocolAddress, saleLink } = sale;
+
+  // Marketplace from the settlement contract on the chain, not OpenSea's say-so.
+  const marketplace = await identifyMarketplace(txHash, network, protocolAddress);
+  const usdPrice = await toUsd(ethPrice, currency);
+  console.log(`Sale confirmed (OpenSea): ${tokenName} — ${ethPrice ?? 'price unknown'} ${currency} ${usdPrice != null ? `($${usdPrice.toFixed(2)})` : '(USD unknown)'}${marketplace ? ` on ${marketplace}` : ''}`);
+  const imageBuffer = imageUrl ? await downloadImageBuffer(imageUrl) : null;
+  await announceSale(ctx, { tokenName, ethPrice, usdPrice, currency, marketplace, saleLink, imageBuffer });
+}
+
+/**
+ * Tweet a sale, then DM the artist about it (with a link to the tweet).
+ *
+ * A failed tweet throws, and handleAlchemyActivity's catch DMs the artist an
+ * alert instead — so every sale produces exactly one DM either way.
+ */
+async function announceSale(ctx, sale) {
+  const result = await postSaleTweet(sale);
+  const price = sale.ethPrice == null ? 'price unknown'
+    : `${formatEth(sale.ethPrice)} ${sale.currency}${sale.usdPrice != null && sale.usdPrice > 0 ? ` ($${formatUsd(sale.usdPrice)})` : ''}`;
+  const tweetId = result?.data?.id;
+  await sendOwnerDm([
+    `SOLD: ${sale.tokenName} — ${price}${sale.marketplace ? ` on ${sale.marketplace}` : ''}`,
+    `${ctx.collectionName} #${ctx.tokenId}${ctx.buyer ? ` → ${shortAddress(ctx.buyer)}` : ''}`,
+    ``,
+    tweetId ? `https://x.com/i/status/${tweetId}` : sale.saleLink,
+  ].join('\n'));
+}
+
+/** DM the artist that a sale may have been missed, with the transaction to look at. */
+async function alertOwner(ctx, what) {
+  await sendOwnerDm([
+    `⚠️ Sales bot: ${ctx.collectionName} #${ctx.tokenId} — ${what}`,
+    ``,
+    txLink(ctx.network, ctx.txHash),
+  ].join('\n'));
+}
+
+function txLink(network, txHash) {
+  if (!txHash) return '(no transaction hash)';
+  return network === 'SHAPE_MAINNET' ? `https://shapescan.xyz/tx/${txHash}` : `https://etherscan.io/tx/${txHash}`;
+}
+
+function shortAddress(a) {
+  return a && a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a;
+}
+
+const USD_STABLECOINS = new Set(['USDC', 'USDT', 'DAI', 'BUSD', 'FRAX', 'LUSD']);
+
+/** Price in USD, or null when unknown. ETH and WETH use the ETH/USD rate. */
+async function toUsd(price, currency) {
+  if (price == null) return null;
+  if (USD_STABLECOINS.has(currency)) return price;
+  if (currency !== 'ETH' && currency !== 'WETH') return null;
+  const ethUsd = await fetchEthUsdPrice();
+  return ethUsd != null ? price * ethUsd : null;
+}
+
+function openSeaAssetLink(network, contractAddress, tokenId, txHash) {
+  return network === 'ETH_MAINNET'
+    ? `https://opensea.io/assets/ethereum/${contractAddress}/${tokenId}`
+    : buildChainExplorerLink(network, contractAddress, tokenId, txHash);
+}
+
+/**
+ * Name, image and OpenSea link for a token: OpenSea first (with retries for a
+ * fresh mint it may not have indexed yet), then the token's own metadata on the
+ * chain for whatever OpenSea did not give — so a dead OpenSea key costs nothing.
+ */
+async function fetchArtwork(contractAddress, tokenId, network, { retry }) {
+  let meta = retry
+    ? await fetchMetadataWithRetry(contractAddress, tokenId, network)
+    : await fetchNftMetadata(contractAddress, tokenId, network);
+  if (isPlaceholderName(contractAddress, meta.tokenName)) meta = { ...meta, tokenName: null };
 
   // OpenSea can still be behind after the retries (the first STIMULANT sale,
   // 2026-10-20, tweeted "#1" with no art). The token's own metadata is on the
@@ -191,118 +375,7 @@ async function handlePrimarySale({ contractAddress, tokenId, txHash, network }) 
       imageUrl:  meta.imageUrl  || chain.imageUrl,
     };
   }
-
-  // ── Marketplace: we already know which contract settled the mint ──────────
-  const marketplace = nameSettlementContract(settlementAddress);
-  if (marketplace) {
-    console.log(`Marketplace resolved: ${marketplace}`);
-  } else {
-    console.log(`Mint settled through unknown contract ${settlementAddress} — tweeting without a marketplace name.`);
-  }
-
-  const ethUsd   = await fetchEthUsdPrice();
-  const usdPrice = ethUsd != null ? ethPrice * ethUsd : null;
-
-  const baseName  = meta.tokenName || `#${tokenId}`;
-  const tokenName = quantity > 1 ? `${baseName} ×${quantity}` : baseName;
-  // The token's OpenSea page even before OpenSea has indexed it (it will have by the time anyone clicks);
-  // an explorer link only where OpenSea has no chain slug for us.
-  const saleLink  = meta.openSeaUrl
-    ?? (network === 'ETH_MAINNET' ? `https://opensea.io/assets/ethereum/${contractAddress}/${tokenId}`
-      : buildChainExplorerLink(network, contractAddress, tokenId, txHash));
-
-  console.log(`Primary sale confirmed: ${tokenName} — ${ethPrice} ETH ${usdPrice != null ? `($${usdPrice.toFixed(2)})` : '(USD unknown)'}${marketplace ? ` on ${marketplace}` : ''}`);
-
-  const imageBuffer = meta.imageUrl ? await downloadImageBuffer(meta.imageUrl) : null;
-
-  await postSaleTweet({
-    tokenName,
-    ethPrice,
-    usdPrice,
-    currency: 'ETH',
-    marketplace,
-    saleLink,
-    imageBuffer,
-  });
-}
-
-/**
- * Secondary sale: the token changed hands, so OpenSea should have a sale
- * record with the price.
- */
-async function handleSecondarySale({ contractAddress, tokenId, txHash, network }) {
-  // ── Wait for OpenSea to index the sale ────────────────────────────────────
-  console.log(`Waiting ${OPENSEA_INDEX_DELAY_MS / 1000}s for OpenSea to index…`);
-  await delay(OPENSEA_INDEX_DELAY_MS);
-
-  // ── Fetch sale details from OpenSea ───────────────────────────────────────
-  let sale;
-  try {
-    sale = await fetchRecentSale(contractAddress, tokenId, network);
-  } catch (err) {
-    console.error('OpenSea lookup failed:', err.message);
-    return;
-  }
-
-  if (!sale) {
-    if (TWEET_WITHOUT_PRICE_NETWORKS.has(network)) {
-      // OpenSea had no sale record for this transfer, but on these chains we
-      // still post a price-less tweet rather than stay silent.
-      console.log(`No OpenSea sale record for ${network} — tweeting without price/image.`);
-      const saleLink = buildChainExplorerLink(network, contractAddress, tokenId, txHash);
-      await postSaleTweet({
-        tokenName:   `#${tokenId}`,
-        ethPrice:    null,
-        usdPrice:    null,
-        currency:    'ETH',
-        marketplace: 'Shape',
-        saleLink,
-        imageBuffer: null,
-      });
-    } else {
-      // The transfer happened but OpenSea has no matching sale — likely a
-      // wallet-to-wallet transfer, not a market sale. Skip it.
-      console.log('No recent sale found on OpenSea for this transfer — skipping.');
-    }
-    return;
-  }
-
-  const { tokenName, imageUrl, ethPrice, currency, protocolAddress, saleLink } = sale;
-
-  // ── Determine the marketplace from the settlement contract ──────────────────
-  // Read it from the chain rather than trusting OpenSea to name it — this is
-  // what correctly identifies Manifold sales instead of mislabeling them OpenSea.
-  const marketplace = await identifyMarketplace(txHash, network, protocolAddress);
-  if (marketplace) {
-    console.log(`Marketplace resolved: ${marketplace}`);
-  } else {
-    console.log('Marketplace could not be identified — tweeting without a marketplace name.');
-  }
-
-  // ── Get USD value ──────────────────────────────────────────────────────────
-  const USD_STABLECOINS = new Set(['USDC', 'USDT', 'DAI', 'BUSD', 'FRAX', 'LUSD']);
-  const ethUsd   = await fetchEthUsdPrice();
-  const usdPrice = ethPrice == null
-    ? null
-    : USD_STABLECOINS.has(currency)
-      ? ethPrice
-      : (ethUsd != null ? ethPrice * ethUsd : null);
-
-  console.log(`Sale confirmed: ${tokenName} — ${ethPrice ?? 'price unknown'} ${currency} ${usdPrice != null ? `($${usdPrice.toFixed(2)})` : '(USD unknown)'}${marketplace ? ` on ${marketplace}` : ''}`);
-
-  // ── Download the artwork image ─────────────────────────────────────────────
-  const imageBuffer = imageUrl ? await downloadImageBuffer(imageUrl) : null;
-
-  // ── Post to Twitter ────────────────────────────────────────────────────────
-  await postSaleTweet({
-    tokenName,
-    ethPrice,
-    usdPrice,
-    currency,
-    marketplace,
-    saleLink,
-    imageBuffer,
-  });
+  return meta;
 }
 
 /**

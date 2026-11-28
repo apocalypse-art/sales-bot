@@ -1,0 +1,93 @@
+#!/usr/bin/env node
+/**
+ * Replays every transfer of the ETH contracts from 2026-07-01 to 2026-11-27
+ * through the bot's pricing (the chain resolver for transfers, the primary
+ * pricing for mints) and prints what the bot would announce. Posts NOTHING and
+ * never calls OpenSea. Run it after any change to how sales are read.
+ *
+ * Needs an Ethereum archive RPC (the bot's Alchemy URL):
+ *   railway run node scripts/verify-sale-resolution.js
+ */
+
+const CONTRACTS = require('../src/contracts');
+const { resolveSecondarySale } = require('../src/saleResolver');
+const { resolvePrimarySale } = require('../src/mintService');
+
+const byName = Object.fromEntries(Object.entries(CONTRACTS).map(([a, c]) => [c.name, a]));
+
+// [date, collection, mint|xfer, tx, from, to, tokenId] — found on-chain 2026-11-27.
+const TRANSFERS = [
+  ["2026-07-02","SR Meeings","xfer","0x317ed16393334864922fa83f9b227493a156401dd82b0c1b20907067b5717f56","0x1430997022e8ccf845af34596ef37f4754983f85","0x3a3548e060be10c2614d0a4cb0c03cc9093fd799",4],
+  ["2026-07-02","SR Meeings","xfer","0x365c81315a05fd0974493d06c5360f016b65e2494cf80dd177050cc0e56716d2","0x3a3548e060be10c2614d0a4cb0c03cc9093fd799","0xef34feb024f0a6f4d5cf3a7cd30bb0f041a6af58",4],
+  ["2026-07-02","Editions","xfer","0x290394119fed2836952fb6ce76dea0b5406479e1333edfaa8700afdcbff207fc","0xd27e9ff403a3fb447689f431d80e517b7363d6c8","0x4ca1c22a3bff99415c1095dc22b3595d2c54c458",34],
+  ["2026-07-02","Editions","xfer","0x71c40f1b23c5567ae9902f6c689a4ba3d161a24e6554383c495816097ca93c32","0x1430997022e8ccf845af34596ef37f4754983f85","0x4ca1c22a3bff99415c1095dc22b3595d2c54c458",34],
+  ["2026-07-02","Editions","xfer","0xab7c506b8177bffbfc7a03d9efaacec196991def16ed0261fb64f7ac964085a5","0x4ca1c22a3bff99415c1095dc22b3595d2c54c458","0x53006f95def268f88dc1b8216654ab56f3afd052",34],
+  ["2026-07-09","Editions","xfer","0x00f180bb0a9addfd90dffb81e56b9f6960d459e1b2c3bd5a15c71600e2a0845c","0x32041159df2447335622d66ae2df175a78bda27d","0xdc85bcd0f0e3f29f0637ebee04394988bdd06b83",34],
+  ["2026-07-09","Editions","xfer","0xe0e7e2c53b5441151b19ba89e21e2dd2921408d3fd7a1c8b21a4b6f04914d0af","0xe11373bfd916eda5f1d0a893ae4d6f3feee3478e","0xdc85bcd0f0e3f29f0637ebee04394988bdd06b83",34],
+  ["2026-07-09","Editions","xfer","0x385d6933f5474cf82c920e3066108fb6124ef8c76839d821474f9f41219ee386","0x19363f5473ee1cf0bc1a647e94606b0b3e37ca2c","0xdc85bcd0f0e3f29f0637ebee04394988bdd06b83",34],
+  ["2026-07-09","Editions","xfer","0x46c12a7f2ecccaa82c2a0582e20fcbad4f51c24c4a98a815a5231a6fa2584bac","0x10e0d3ac359524b67a96ba6d06be86b2a1b0f45b","0xdc85bcd0f0e3f29f0637ebee04394988bdd06b83",34],
+  ["2026-07-15","The Origins","xfer","0x1c7a12dc45b3e59a688adf855a2713d2ba21527a8bdd86f06192f46a16df7ba4","0x6215e708a7b61f5ed49642f692f28ba09b807725","0x625e5e3475ff85193405dc3f1753ad018cf9a52f",3],
+  ["2026-07-17","Art Cards","xfer","0x020191b39e5fe548ae7419fd952ededf030f157178a08894f1cff1e8949792d1","0x6215e708a7b61f5ed49642f692f28ba09b807725","0x625e5e3475ff85193405dc3f1753ad018cf9a52f",9],
+  ["2026-07-17","Art Cards","xfer","0xb5540206a2ec5ce400b2bb7502f8ec75be618b708c5e62cf24100fc3ec302ee3","0x6215e708a7b61f5ed49642f692f28ba09b807725","0x625e5e3475ff85193405dc3f1753ad018cf9a52f",12],
+  ["2026-07-17","Editions","xfer","0xa08e94c9cc6b3b757c3c890c1396da159b3b49472bf507e7606d53ffa4673b14","0x6215e708a7b61f5ed49642f692f28ba09b807725","0x625e5e3475ff85193405dc3f1753ad018cf9a52f",27],
+  ["2026-07-17","Editions","xfer","0xf818ca7f1e66a3fad06f3d0989416199c6609f59018981e17d3a9978be6b0848","0x6215e708a7b61f5ed49642f692f28ba09b807725","0x625e5e3475ff85193405dc3f1753ad018cf9a52f",32],
+  ["2026-07-27","Editions","xfer","0x5c64f4809afb6e30aa3c22745015ae7df0f154f7685dcc0f0a57accc2277d4a1","0xa34843914071b139c9e3cee438534d46bfa97921","0x14727e52e7a2c6a85bbfe73077f376567e75822a",34],
+  ["2026-07-27","Editions","xfer","0xf4e3d0d82bc89563a5f0bf0a1f4b3ed4fad96c6da6ef1d029058ef4101807e9f","0x5b2e49c3087bc3a16bd759975e86ed56613a22a1","0x882bd179ffa67dd35964be9637d8ae4937ea180c",34],
+  ["2026-07-27","Editions","xfer","0xe4d3a92bd795d02b3c9762d6c3a48f5b69235799c56e30a9054c3f530e67c8bf","0xd29e4d7f20f39add56a3c070d7ba352b97c5783c","0xa6170019f672d6ccea847e63c31951a8c62b170c",34],
+  ["2026-08-01","The Origins","xfer","0xcde5fc7622588a57471d36f83e8ab03be81d3b3936c9642947e4d2446b4a807d","0x3a3548e060be10c2614d0a4cb0c03cc9093fd799","0x1430997022e8ccf845af34596ef37f4754983f85",10],
+  ["2026-08-03","The Origins","xfer","0x3077e95d04b4d2d672037e700251df6c3d3bcc8f2e75a7958997ef9f0662e511","0x1430997022e8ccf845af34596ef37f4754983f85","0x3a3548e060be10c2614d0a4cb0c03cc9093fd799",10],
+  ["2026-08-03","The Origins","xfer","0xeb7129ba079543d550eca7b8d4d7fb92766de989a352b4ae710c0d8f8a8e0334","0x1430997022e8ccf845af34596ef37f4754983f85","0x3a3548e060be10c2614d0a4cb0c03cc9093fd799",9],
+  ["2026-08-07","Editions","xfer","0x596687e765dc62f0c1839f186130478639f8a4bcf1ff6406462b321059835d30","0x42d560f0c118a0a2f90cebaf1f469d75821d2ffb","0xef34feb024f0a6f4d5cf3a7cd30bb0f041a6af58",34],
+  ["2026-08-19","The Oversoul","mint","0x265239a404336b258e90f8ecadfe6ff80d2d5d08653ead04f0a7729ab9d3ddb6","0x0000000000000000000000000000000000000000","0xfc0c476530d9742cb116027c04559d0dc26bbd12",20],
+  ["2026-08-21","Editions","xfer","0x9a4aa3d19eec8e1f921847b88ce6930b4e696b032b2714eb8a482aba61f2c30e","0x45cd58d987c557a912a5f327328fe8b110c1ba4f","0x1c77d8be02c34c054202ce8b6db678a20a90fbcd",34],
+  ["2026-08-24","The Oversoul","mint","0x616457eb65acefaaae1001430e30c193002d327bbc7d504885582c15131929cb","0x0000000000000000000000000000000000000000","0xd29d61b626adde7eabb9059f3b687d12f082a87a",21],
+  ["2026-08-24","The Oversoul","xfer","0xde94b7b652411d78ca795c096e4634fa0695c52be783c343017f8364693a3db1","0xd29d61b626adde7eabb9059f3b687d12f082a87a","0x9b4b835461139417c17edba9cc432f9a7d931cd2",21],
+  ["2026-09-20","Editions","xfer","0xd4e9c57236872bd1e896cacab3b6f045943d0c9e79fd47c5520f6f15c581389f","0xe68e4a5eaaa13f21c7665dcb472686366d55eda5","0xb929c7215c0ec8ebad5fbf73b1da63bccfff1896",34],
+  ["2026-09-30","Meeings","xfer","0xbf4c508fbccc423d581cf1f4cba168fb585b4f80905735931087f9998c5bd795","0x73e9f114536c6807b6d9388bbf76f5404c621a77","0x8b9a33656e38924d09e210ff0c817ee723fd473b",7],
+  ["2026-10-20","STIMULANT","mint","0x226abe1982e524b3dc5aebfa20cda8ae0c86b9df781c7227fc86619b39842f3d","0x0000000000000000000000000000000000000000","0xfc0c476530d9742cb116027c04559d0dc26bbd12",1],
+  ["2026-10-20","STIMULANT","mint","0xbb89ce9a762795a37caa7daff0b0c22585a079bf5cdd6c91084e1a8f517a752a","0x0000000000000000000000000000000000000000","0xef34feb024f0a6f4d5cf3a7cd30bb0f041a6af58",2],
+  ["2026-10-20","STIMULANT","mint","0x8e4ee0cba9b2106b68d2423d7d68cc4449d04b23a51f389d14d7338f98db2a26","0x0000000000000000000000000000000000000000","0x7485ac6d8534691993348d51ab0f131a19fff763",3],
+  ["2026-10-21","STIMULANT","mint","0xeca1f20072cc58e0fdaa76569da317a931cd300939829f3fb73da4ad060bb23f","0x0000000000000000000000000000000000000000","0x1cf5a58f0625a88eef02bc4a616e0ba0f1a51beb",4],
+  ["2026-10-21","STIMULANT","mint","0xbbdf22030bb193e21c7f348bdda68fed6f5130ab5081ae0702682dc18e6f8e8e","0x0000000000000000000000000000000000000000","0xcc6c1d21e8474b3578e69eb036c712ab08ffdfbb",5],
+  ["2026-10-21","STIMULANT","mint","0x53731d67604ac2c9c5868197aa104a8d0c1c6917f415b9d39002114e428c8920","0x0000000000000000000000000000000000000000","0xc6234427c69e3bd5fff0dd6945bd6d7a3471f542",6],
+  ["2026-10-21","STIMULANT","mint","0xd5ccd3b0651165ebb2daa28ad2cfdc13e9a990a560cffa71accd02c8ecc7e087","0x0000000000000000000000000000000000000000","0x9658a1b2be203a88ccb370338ee5123cf5621518",7],
+  ["2026-10-24","Editions","xfer","0x71945a507ae1839cee29343f597b110a940443f87b22746bd0afcd7a8f2313e8","0xe9ad6041bfd863415fd483bc2471db2dfd065a0b","0x0c635d3853387f17ef991bb18d129b42bae61149",34],
+  ["2026-10-24","Editions","xfer","0x1f5e1b67693e5626728eabcbb84c739799bcdfb7ed1859e13bbe57cae3c088f0","0x10a877afb5ec92e9050594c7c24b9b78d13c324b","0xe9ad6041bfd863415fd483bc2471db2dfd065a0b",34],
+  ["2026-10-24","The Oversoul","mint","0xda665554d9950eaa35747763d5a3ca20d9a82c754ebb0d31b0600d087c6adcc9","0x0000000000000000000000000000000000000000","0x8e2ad92d1986c37d4cc9618c13ae9950f4d3192b",22],
+  ["2026-10-29","STIMULANT","xfer","0xa70180f93ae7c3ca9258565c0027e9bb892eaeb57202a9406fcd8ac1eecd93db","0xef34feb024f0a6f4d5cf3a7cd30bb0f041a6af58","0x9382d731debbef37af2512489d55b8c1a594db87",2],
+  ["2026-10-30","STIMULANT","mint","0x7f8bd81de189c6748b9b1409cf263ab94d08ab94e2bdf614e170b3f73f73abdd","0x0000000000000000000000000000000000000000","0xcadad41ed0cb4227d3fdbc607cf5f24ce3848a3f",8],
+  ["2026-10-31","STIMULANT","mint","0x236dc6dd6f2c19c5f4a26b326dfbbe9c81855d42d34bb1e8eb9be8abb35b4211","0x0000000000000000000000000000000000000000","0x8e2ad92d1986c37d4cc9618c13ae9950f4d3192b",9],
+  ["2026-11-02","STIMULANT","mint","0x749f350931763b54e264829551caba3c87dc9281a1b42e6e46085caaec929618","0x0000000000000000000000000000000000000000","0xce723e6912ff14b7f5db305eb3c3091b50b308e6",10],
+  ["2026-11-04","STIMULANT","mint","0x07b053b4c7974c31a84bd504918db9fed1cf3d928879f24c44e11d93697330ef","0x0000000000000000000000000000000000000000","0x3852471d266d9e2222ca9fdd922bafc904dc49e5",11],
+  ["2026-11-07","STIMULANT","mint","0x4ec5373a660bc3b045e39daa283a4e8ad5d75e02591d518eb5f8e8a094a095cf","0x0000000000000000000000000000000000000000","0x22fc880ec780ed3e5fa56d7e715021af4fdd9d1e",12],
+  ["2026-11-09","Art Cards","xfer","0xf2fd7717dc98cb2f42bb22475dd07092c55bf0268e0a19c6832db967fe10d1c9","0x11267972b5ec7554fe1b315390c8315f91c4826e","0x73d82a6cd1e908224b91dd4b37fcf39543559c95",2],
+  ["2026-11-10","Editions","xfer","0x6a34cfd48020c8ddbfb0b18cb39008aae78a9fb601fff98a82530993ca93fbbc","0x0c635d3853387f17ef991bb18d129b42bae61149","0x723e8a547794b23d273c167632d9fe57a9036b8f",34],
+  ["2026-11-17","STIMULANT","xfer","0x49b3a9926f259177ebb0504c3775423171cfdcd31b46c47ad5b1f8adf7484918","0xcc6c1d21e8474b3578e69eb036c712ab08ffdfbb","0x3852471d266d9e2222ca9fdd922bafc904dc49e5",5],
+  ["2026-11-28","The Origins","xfer","0xd94f5f1ee73dee2d16b1e67118bee6be3208b04a44b637a728d4a53d235cd0fc","0x1430997022e8ccf845af34596ef37f4754983f85","0x3a3548e060be10c2614d0a4cb0c03cc9093fd799",28],
+  ["2026-11-28","The Origins","xfer","0xd8e3d1436054493c55f793e454acfe6110ef4fc946071f62f6f7c34fe9053a80","0x3a3548e060be10c2614d0a4cb0c03cc9093fd799","0xfc0c476530d9742cb116027c04559d0dc26bbd12",28],
+];
+
+(async () => {
+  if (!process.env.ALCHEMY_RPC_URL) {
+    console.error('ALCHEMY_RPC_URL is not set. Run: railway run node scripts/verify-sale-resolution.js');
+    process.exit(1);
+  }
+  let sales = 0, unknown = 0;
+  for (const [date, name, kind, txHash, fromAddress, toAddress, tokenId] of TRANSFERS) {
+    const contractAddress = byName[name];
+    let verdict;
+    if (kind === 'mint') {
+      const p = await resolvePrimarySale({ txHash, contractAddress, network: 'ETH_MAINNET' });
+      verdict = !p ? 'UNKNOWN  could not read the mint'
+        : p.isFree ? 'skip     free mint / airdrop'
+        : (sales++, `SALE     ${p.ethPrice} ETH (mint)`);
+    } else {
+      const r = await resolveSecondarySale({ txHash, contractAddress, tokenId: String(tokenId), network: 'ETH_MAINNET', fromAddress, toAddress });
+      verdict = r.kind === 'sale' ? (sales++, `SALE     ${r.ethPrice} ${r.currency}${r.quantity > 1 ? ' ×' + r.quantity : ''} on ${r.marketplace}`)
+        : r.kind === 'not-a-sale' ? `skip     ${r.reason}`
+        : (unknown++, `UNKNOWN  ${r.reason}`);
+    }
+    console.log(`${date}  ${name.padEnd(13)} #${String(tokenId).padEnd(4)} ${verdict}`);
+  }
+  console.log(`\n${TRANSFERS.length} transfers: ${sales} sales, ${unknown} the chain could not price.`);
+})();

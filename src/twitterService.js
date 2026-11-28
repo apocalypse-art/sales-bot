@@ -26,6 +26,26 @@ function getClient() {
 }
 
 /**
+ * The client DMs are sent with.
+ *
+ * The posting keys (TWITTER_*) are "read-write" only — X refuses DMs from
+ * them. The Oversoul site already has DM-capable keys for the bot account
+ * (its X_API_KEY / X_API_SECRET / X_ACCESS_TOKEN / X_ACCESS_TOKEN_SECRET), so
+ * the same four, under the same names, are used here for DMs only. Posting
+ * never touches them. Without all four, DMs fall back to the posting keys.
+ */
+function getDmClient() {
+  const { X_API_KEY, X_API_SECRET, X_ACCESS_TOKEN, X_ACCESS_TOKEN_SECRET } = process.env;
+  if (X_API_KEY && X_API_SECRET && X_ACCESS_TOKEN && X_ACCESS_TOKEN_SECRET) {
+    return new TwitterApi({
+      appKey: X_API_KEY, appSecret: X_API_SECRET,
+      accessToken: X_ACCESS_TOKEN, accessSecret: X_ACCESS_TOKEN_SECRET,
+    });
+  }
+  return getClient();
+}
+
+/**
  * Post a sale tweet.
  *
  * @param {object} opts
@@ -86,6 +106,40 @@ async function postSaleTweet({ tokenName, ethPrice, usdPrice, currency = 'ETH', 
   return result;
 }
 
+// ── Direct message to the artist ───────────────────────────────────────────────
+
+// Who gets the DMs: the account the Oversoul site DMs too (its X_NOTIFY_HANDLE).
+// Override with NOTIFY_HANDLE on Railway. Sent FROM the bot's own account
+// (@AP0CALYPSE_BOT) — X does not let an account DM itself.
+const DEFAULT_NOTIFY_HANDLE = 'ap0calypse';
+let cachedRecipientId = null;
+
+/**
+ * DM the artist. Never throws: a notification must not break what it reports
+ * on — a failed DM is logged and the sale carries on.
+ */
+async function sendOwnerDm(text) {
+  try {
+    if (process.env.SALES_BOT_SUPPRESS_DMS === 'true') {
+      console.log('DM suppressed (SALES_BOT_SUPPRESS_DMS):\n' + text);
+      return false;
+    }
+    const client = getDmClient();
+    if (!cachedRecipientId) {
+      const handle = (process.env.NOTIFY_HANDLE || DEFAULT_NOTIFY_HANDLE).replace(/^@/, '');
+      const user = await client.v2.userByUsername(handle);
+      if (!user.data?.id) throw new Error(`no X account @${handle}`);
+      cachedRecipientId = user.data.id;
+    }
+    await client.v2.sendDmToParticipant(cachedRecipientId, { text });
+    console.log('DM sent to the artist.');
+    return true;
+  } catch (err) {
+    console.warn('Could not DM the artist:', err.data?.detail ?? err.message);
+    return false;
+  }
+}
+
 // ── Formatting helpers ─────────────────────────────────────────────────────────
 
 function formatEth(value) {
@@ -98,4 +152,4 @@ function formatUsd(value) {
   return value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
-module.exports = { postSaleTweet };
+module.exports = { postSaleTweet, sendOwnerDm, formatEth, formatUsd };
